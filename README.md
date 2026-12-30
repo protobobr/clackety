@@ -43,7 +43,7 @@ Of course, great mechanical keyboards are not cheap — and owning a few to expl
 - **🎚️ Shape it to your mood** — Shift pitch up or down, add gentle key-to-key variation so fast typing stays organic instead of robotic, widen the stereo spread across the board, or dial back key-up sounds.
 - **🎹 Play with switches like a desk toy** — Tap the sculpted mini keycaps (which even shift into retro IBM pebble-beige on the Model M) or just type straight inside the window with zero system alert beeps.
 - **📦 Bring your own favorites** — Already collect Mechvibes soundpacks? Import any Mechvibes v1/v2 or Clackety folder or `.zip` and keep it right alongside the built-in switches.
-- **🔒 Quiet, light, and private** — Lives softly in your menu bar or KDE system tray, pauses automatically in macOS password fields, toggles anywhere with `⌃⌥⌘K` on macOS, and never translates, logs, stores, or transmits a single character you type.
+- **🔒 Quiet, light, and private** — Lives softly in your menu bar or KDE system tray, pauses automatically in macOS password fields, toggles anywhere with `⌃⌥⌘K` on macOS, makes no background network requests (update checks in **Tune** / the tray menu are strictly manual), and never translates, logs, stores, or transmits a single character you type.
 
 <a id="soundpacks"></a>
 ## 🎛️ Choose your sound

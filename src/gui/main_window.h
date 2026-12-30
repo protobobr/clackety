@@ -8,6 +8,7 @@
 #include <QCloseEvent>
 #include <QCoreApplication>
 #include <QCursor>
+#include <QDesktopServices>
 #include <QElapsedTimer>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -15,6 +16,8 @@
 #include <QGridLayout>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QMenu>
 #include <QMessageBox>
@@ -28,7 +31,9 @@
 #include <QStyleHints>
 #include <QSystemTrayIcon>
 #include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
+#include <QVersionNumber>
 #include <QWidget>
 
 #include <optional>
@@ -36,6 +41,39 @@
 #include <vector>
 
 namespace clackety {
+
+inline constexpr const char *kReleasesApiUrl = "https://api.github.com/repos/protobobr/clackety/releases/latest";
+inline constexpr const char *kReleasesPageUrl = "https://github.com/protobobr/clackety/releases/latest";
+
+enum class VersionCompare { Invalid, Older, Equal, Newer };
+
+inline VersionCompare compareVersionStrings(QString candidate, QString current) {
+    auto parse = [](QString s, QVersionNumber &num, QString &pre) {
+        s = s.trimmed();
+        if (s.startsWith('v') || s.startsWith('V')) s.remove(0, 1);
+        const QString noBuild = s.section('+', 0, 0);
+        const QString core = noBuild.section('-', 0, 0);
+        pre = noBuild.contains('-') ? noBuild.section('-', 1) : QString();
+        qsizetype suffix = 0;
+        num = QVersionNumber::fromString(core, &suffix);
+        return !num.isNull() && suffix == core.size();
+    };
+    QVersionNumber candNum, curNum;
+    QString candPre, curPre;
+    if (!parse(std::move(candidate), candNum, candPre) || !parse(std::move(current), curNum, curPre)) {
+        return VersionCompare::Invalid;
+    }
+    const int cmp = QVersionNumber::compare(candNum.normalized(), curNum.normalized());
+    if (cmp > 0) return VersionCompare::Newer;
+    if (cmp < 0) return VersionCompare::Older;
+    if (curPre.isEmpty() != candPre.isEmpty()) {
+        return candPre.isEmpty() ? VersionCompare::Newer : VersionCompare::Older;
+    }
+    if (candPre != curPre) {
+        return candPre > curPre ? VersionCompare::Newer : VersionCompare::Older;
+    }
+    return VersionCompare::Equal;
+}
 
 inline QString findImporterScript() {
     const QString appDir = QCoreApplication::applicationDirPath();
@@ -164,8 +202,23 @@ public:
         }
     }
 
+    ~ClacketyWindow() override {
+        if (updateProc_) {
+            QProcess *p = updateProc_;
+            updateProc_ = nullptr;
+            p->kill();
+            p->waitForFinished(200);
+        }
+    }
+
     void requestQuit() {
         quitting_ = true;
+        if (updateProc_) {
+            QProcess *p = updateProc_;
+            updateProc_ = nullptr;
+            p->kill();
+            p->waitForFinished(200);
+        }
         if (tray_) tray_->hide();
         QApplication::quit();
     }
@@ -691,6 +744,36 @@ private:
                   &constVolSwitch_,
                   [this](bool on) { backend_->setConstantVolume(on); refreshStatus(true); }, true);
 #endif
+        tLay->addWidget(makeDivider());
+        {
+            auto *row = new QHBoxLayout();
+            row->setContentsMargins(0, 7, 0, 7);
+            row->setSpacing(10);
+            auto *tb = new QVBoxLayout();
+            tb->setSpacing(1);
+            auto *tl = new QLabel("Updates");
+            tl->setFont(uiFont(11, QFont::Medium));
+            primaryLabels_.push_back(tl);
+            updateSubLabel_ = new QLabel();
+            updateSubLabel_->setTextFormat(Qt::RichText);
+            updateSubLabel_->setFont(uiFont(10));
+            updateSubLabel_->setWordWrap(true);
+            secondaryLabels_.push_back(updateSubLabel_);
+            tb->addWidget(tl);
+            tb->addWidget(updateSubLabel_);
+
+            updateBtn_ = new PillButton("Check for Updates");
+            updateBtn_->setOnClick([this]() {
+                if (updateState_ == UpdateState::Available && updateUrl_.isValid()) {
+                    QDesktopServices::openUrl(updateUrl_);
+                } else {
+                    checkForUpdates();
+                }
+            });
+            row->addLayout(tb, 1);
+            row->addWidget(updateBtn_);
+            tLay->addLayout(row);
+        }
         lay->addWidget(togglesCard);
 
         // Permission status + Reset Tuning
@@ -763,6 +846,22 @@ private:
         trayMenu_->addSeparator();
         auto *openAct = trayMenu_->addAction("Open Clackety…");
         connect(openAct, &QAction::triggered, this, [this]() { showAndFocus(); });
+        if (updateState_ == UpdateState::Available && !updateLatestTag_.isEmpty()) {
+            auto *updAct = trayMenu_->addAction(QString("Update Available (%1)…").arg(updateLatestTag_));
+            connect(updAct, &QAction::triggered, this, [this]() {
+                if (updateUrl_.isValid()) QDesktopServices::openUrl(updateUrl_);
+                else { showAndFocus(); selectTab(1); }
+            });
+        } else {
+            auto *updAct = trayMenu_->addAction(
+                updateState_ == UpdateState::Checking ? "Checking for Updates…" : "Check for Updates…");
+            updAct->setEnabled(updateState_ != UpdateState::Checking);
+            connect(updAct, &QAction::triggered, this, [this]() {
+                showAndFocus();
+                selectTab(1);
+                checkForUpdates();
+            });
+        }
         auto *quitAct = trayMenu_->addAction("Quit Clackety");
         connect(quitAct, &QAction::triggered, this, [this]() { requestQuit(); });
     }
@@ -1157,6 +1256,7 @@ private:
 
         for (auto *k : keycaps_) k->setVisuals(ac, activePack_.isRetroIBM, theme_.dark);
         updateDemoButton();
+        updateUpdateUI();
     }
 
     void updateDemoButton() {
@@ -1280,6 +1380,165 @@ private:
         proc->start("python3", args);
     }
 
+    void updateUpdateUI() {
+        if (!updateBtn_ || !updateSubLabel_) return;
+        const QString curVer = QCoreApplication::applicationVersion();
+        const QString curEsc = curVer.toHtmlEscaped();
+        switch (updateState_) {
+            case UpdateState::Idle:
+                updateSubLabel_->setText(QString("v%1 · manual check only").arg(curEsc));
+                updateSubLabel_->setToolTip({});
+                updateBtn_->setText("Check for Updates");
+                updateBtn_->setEnabled(true);
+                updateBtn_->setColors(theme_.pillBg, theme_.pillHover, theme_.textPrimary);
+                break;
+            case UpdateState::Checking:
+                updateSubLabel_->setText("Checking GitHub Releases…");
+                updateSubLabel_->setToolTip({});
+                updateBtn_->setText("Checking…");
+                updateBtn_->setEnabled(false);
+                updateBtn_->setColors(theme_.pillBg, theme_.pillHover, theme_.textSecondary);
+                break;
+            case UpdateState::UpToDate:
+                updateSubLabel_->setText(
+                    QString("<span style='color:#34c759;font-weight:700;'>✓</span>&nbsp; Up to date (v%1)").arg(curEsc));
+                updateSubLabel_->setToolTip({});
+                updateBtn_->setText("Check Again");
+                updateBtn_->setEnabled(true);
+                updateBtn_->setColors(theme_.pillBg, theme_.pillHover, theme_.textPrimary);
+                break;
+            case UpdateState::Available: {
+                const QString tagEsc = updateLatestTag_.toHtmlEscaped();
+                updateSubLabel_->setText(QString("%1 is available").arg(tagEsc));
+                updateSubLabel_->setToolTip(updateUrl_.toString());
+                updateBtn_->setText(QString("Open %1 ↗").arg(updateLatestTag_));
+                updateBtn_->setEnabled(true);
+                const QColor ac = activePack_.accent;
+                const QColor acText = readableAccent(ac, theme_.dark);
+                updateBtn_->setColors(withAlpha(ac, theme_.dark ? 0.24 : 0.14),
+                                      withAlpha(ac, theme_.dark ? 0.34 : 0.22),
+                                      acText);
+                break;
+            }
+            case UpdateState::Error:
+                updateSubLabel_->setText(
+                    QString("<span style='color:#ff9500;font-weight:600;'>⚠</span>&nbsp; %1")
+                        .arg(updateError_.toHtmlEscaped()));
+                updateSubLabel_->setToolTip(updateErrorDetail_);
+                updateBtn_->setText("Try Again");
+                updateBtn_->setEnabled(true);
+                updateBtn_->setColors(theme_.pillBg, theme_.pillHover, theme_.textPrimary);
+                break;
+        }
+    }
+
+    void checkForUpdates() {
+        if (updateProc_) return;
+
+        const QString curl = QStandardPaths::findExecutable("curl");
+        const QString py = curl.isEmpty() ? QStandardPaths::findExecutable("python3") : QString();
+        if (curl.isEmpty() && py.isEmpty()) {
+            updateState_ = UpdateState::Error;
+            updateError_ = "No curl or python3 found";
+            updateErrorDetail_.clear();
+            updateUpdateUI();
+            rebuildTrayMenu();
+            updateWindowHeight();
+            return;
+        }
+
+        updateState_ = UpdateState::Checking;
+        updateError_.clear();
+        updateErrorDetail_.clear();
+        updateUpdateUI();
+        rebuildTrayMenu();
+
+        const QString ua = QString("Clackety/%1").arg(QCoreApplication::applicationVersion());
+        auto *proc = new QProcess(this);
+        updateProc_ = proc;
+
+        auto finishError = [this, proc](const QString &msg, const QString &detail) {
+            if (updateProc_ != proc) return;
+            updateProc_ = nullptr;
+            proc->deleteLater();
+            updateState_ = UpdateState::Error;
+            updateError_ = msg;
+            updateErrorDetail_ = detail;
+            updateUpdateUI();
+            rebuildTrayMenu();
+            updateWindowHeight();
+        };
+
+        connect(proc, &QProcess::errorOccurred, this, [finishError, proc](QProcess::ProcessError) {
+            finishError("Couldn't start update check", proc->errorString());
+        });
+
+        connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+                [this, proc, finishError](int code, QProcess::ExitStatus status) {
+                    if (updateProc_ != proc) return;
+                    const QByteArray out = proc->readAllStandardOutput();
+                    const QString err = QString::fromUtf8(proc->readAllStandardError()).trimmed();
+                    if (status != QProcess::NormalExit || code != 0) {
+                        if (err.contains("403") || err.contains("429")) {
+                            finishError("GitHub rate limit reached", err);
+                        } else if (code == 28 || err.contains("timed out", Qt::CaseInsensitive)) {
+                            finishError("Request timed out", err);
+                        } else {
+                            finishError("Couldn't check for updates", err);
+                        }
+                        return;
+                    }
+
+                    const QJsonDocument doc = QJsonDocument::fromJson(out);
+                    if (!doc.isObject()) {
+                        finishError("Unexpected GitHub response", QString::fromUtf8(out.left(200)));
+                        return;
+                    }
+                    const QJsonObject obj = doc.object();
+                    QString tag = obj.value("tag_name").toString().trimmed();
+                    const QString cur = QCoreApplication::applicationVersion();
+                    const VersionCompare cmp = compareVersionStrings(tag, cur);
+                    if (cmp == VersionCompare::Invalid) {
+                        finishError("Couldn't parse release version", tag);
+                        return;
+                    }
+                    if (!tag.startsWith('v') && !tag.startsWith('V')) tag.prepend('v');
+
+                    QUrl url(obj.value("html_url").toString().trimmed());
+                    if (!url.isValid() || url.scheme() != "https" || url.host() != "github.com") {
+                        url = QUrl(QString::fromLatin1(kReleasesPageUrl));
+                    }
+
+                    updateProc_ = nullptr;
+                    proc->deleteLater();
+                    updateLatestTag_ = tag;
+                    updateUrl_ = url;
+                    updateState_ = (cmp == VersionCompare::Newer) ? UpdateState::Available : UpdateState::UpToDate;
+                    updateUpdateUI();
+                    rebuildTrayMenu();
+                    updateWindowHeight();
+                });
+
+        if (!curl.isEmpty()) {
+            proc->start(curl, {
+                "-fsSL",
+                "--max-time", "10",
+                "-H", "Accept: application/vnd.github+json",
+                "-H", "User-Agent: " + ua,
+                QString::fromLatin1(kReleasesApiUrl)
+            });
+        } else {
+            proc->start(py, {
+                "-c",
+                "import sys, urllib.request; "
+                "r = urllib.request.Request(sys.argv[1], headers={'Accept': 'application/vnd.github+json', 'User-Agent': sys.argv[2]}); "
+                "sys.stdout.write(urllib.request.urlopen(r, timeout=10).read().decode('utf-8'))",
+                QString::fromLatin1(kReleasesApiUrl),
+                ua
+            });
+        }
+    }
+
     ClacketyBackend *backend_ = nullptr;
     bool enableTray_ = true;
     bool quitting_ = false;
@@ -1364,6 +1623,16 @@ private:
     QLabel *loginSubLabel_ = nullptr;
     QLabel *permFootLabel_ = nullptr;
     PillButton *resetBtn_ = nullptr;
+
+    enum class UpdateState { Idle, Checking, UpToDate, Available, Error };
+    UpdateState updateState_ = UpdateState::Idle;
+    QString updateLatestTag_;
+    QUrl updateUrl_;
+    QString updateError_;
+    QString updateErrorDetail_;
+    QProcess *updateProc_ = nullptr;
+    QLabel *updateSubLabel_ = nullptr;
+    PillButton *updateBtn_ = nullptr;
 
     QLabel *footerLeft_ = nullptr;
     QLabel *footerClacks_ = nullptr;
